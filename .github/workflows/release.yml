@@ -43,11 +43,11 @@ jobs:
           releaseBody: |
             ## What's Changed
 
-            - Fixed continuous mode input detection and removed the ~147 CPS bottleneck using on-demand low-level hooks with injected-event filtering and `MsgWaitForMultipleObjects`
-            - Added high-resolution Windows timer (`timeBeginPeriod(1)`), 2 ms spin-wait scheduling, lock-free physical input tracking, and batched multi-button `SendInput`
-            - Improved portrait/landscape window height bounds and resizing behavior
+            - Added hardware scan codes and extended-key flags to injected keyboard events so repeated keys register reliably in games
+            - Shortened the keyboard input label from "Key to repeat" to "Key"
+            - Removed the "Output key updated" toast when changing the keyboard key
 
-            **Full Changelog**: https://github.com/zualo/vibeclicker/compare/app-v0.3.2...app-v0.3.3
+            **Full Changelog**: https://github.com/zualo/vibeclicker/compare/app-v0.3.3...app-v0.3.4
           releaseDraft: false
           prerelease: false
           uploadUpdaterJson: true

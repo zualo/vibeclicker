@@ -553,7 +553,7 @@ impl ClickEngine {
                         let buttons = buttons_to_click(&options);
                         let accepted_buttons = send_batched_mouse_clicks(buttons.as_slice());
                         accepted_clicks = accepted_buttons as u64;
-                    } else if send_input(&options) {
+                    } else if send_input(&options, interval) {
                         accepted_clicks = clicks_per_action(&options);
                     }
                     if accepted_clicks > 0 {
@@ -838,10 +838,10 @@ fn excluded_window_is_foreground(_: isize) -> bool {
 }
 
 #[cfg(windows)]
-fn send_input(options: &ClickOptions) -> bool {
+fn send_input(options: &ClickOptions, interval: Duration) -> bool {
     match options.mode {
         InputMode::Mouse => send_mouse_click(options.mouse_button, options.click_type),
-        InputMode::Keyboard => send_key_press(options.keyboard_key),
+        InputMode::Keyboard => send_key_press(options.keyboard_key, interval),
     }
 }
 
@@ -926,28 +926,116 @@ fn send_batched_mouse_clicks(buttons: &[MouseButton]) -> usize {
 }
 
 #[cfg(windows)]
-fn send_key_press(key_code: u32) -> bool {
+fn is_extended_virtual_key(key_code: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VIRTUAL_KEY, VK_APPS, VK_CANCEL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME,
+        VK_INSERT, VK_LEFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT,
+        VK_RMENU, VK_RWIN, VK_SNAPSHOT, VK_UP,
+    };
+    matches!(
+        VIRTUAL_KEY(key_code as u16),
+        VK_CANCEL
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_END
+            | VK_HOME
+            | VK_LEFT
+            | VK_UP
+            | VK_RIGHT
+            | VK_DOWN
+            | VK_SNAPSHOT
+            | VK_INSERT
+            | VK_DELETE
+            | VK_LWIN
+            | VK_RWIN
+            | VK_APPS
+            | VK_DIVIDE
+            | VK_NUMLOCK
+            | VK_RCONTROL
+            | VK_RMENU
+    )
+}
+
+#[cfg(windows)]
+fn resolve_scan_code(key_code: u32) -> (u16, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, MAPVK_VK_TO_VSC, MAPVK_VK_TO_VSC_EX,
+    };
+    let mapped = unsafe {
+        let extended = MapVirtualKeyW(key_code, MAPVK_VK_TO_VSC_EX);
+        if extended != 0 {
+            extended
+        } else {
+            MapVirtualKeyW(key_code, MAPVK_VK_TO_VSC)
+        }
+    };
+    let scan_code = (mapped & 0xFF) as u16;
+    let is_extended = ((mapped >> 8) & 0xFF) == 0xE0 || is_extended_virtual_key(key_code);
+    (scan_code, is_extended)
+}
+
+#[cfg(windows)]
+fn build_key_inputs_with_scan(
+    key_code: u32,
+    scan_code: u16,
+    is_extended: bool,
+) -> [windows::Win32::UI::Input::KeyboardAndMouse::INPUT; 2] {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    // Populate both `wVk` and `wScan` (without `KEYEVENTF_SCANCODE`) so standard Win32 apps
+    // receive the virtual key while DirectInput/RawInput games receive the hardware scan code
+    // and extended-key flag. Unmapped VKs (`wScan == 0`) also fall back to `wVk` cleanly.
+    let base_flags = if is_extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
     };
     let make_input = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(key_code as u16),
-                wScan: 0,
+                wScan: scan_code,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     };
-    let inputs = [make_input(Default::default()), make_input(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2 }
+    [make_input(base_flags), make_input(base_flags | KEYEVENTF_KEYUP)]
+}
+
+#[cfg(windows)]
+fn build_key_press_inputs(
+    key_code: u32,
+) -> [windows::Win32::UI::Input::KeyboardAndMouse::INPUT; 2] {
+    let (scan_code, is_extended) = resolve_scan_code(key_code);
+    build_key_inputs_with_scan(key_code, scan_code, is_extended)
+}
+
+#[cfg(any(windows, test))]
+fn key_hold_duration(interval: Duration) -> Duration {
+    (interval / 2).min(Duration::from_millis(20))
+}
+
+#[cfg(windows)]
+fn send_key_press(key_code: u32, interval: Duration) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    let [down, up] = build_key_press_inputs(key_code);
+    let input_size = std::mem::size_of::<INPUT>() as i32;
+    let down_sent = unsafe { SendInput(&[down], input_size) == 1 };
+    let hold = key_hold_duration(interval);
+    if !hold.is_zero() {
+        thread::sleep(hold);
+    }
+    let up_sent = unsafe { SendInput(&[up], input_size) == 1 };
+    down_sent && up_sent
 }
 
 #[cfg(not(windows))]
-fn send_input(_: &ClickOptions) -> bool {
+fn send_input(_: &ClickOptions, _: Duration) -> bool {
     false
 }
 
@@ -1412,6 +1500,139 @@ mod tests {
         assert_eq!(
             selected_multi.as_slice(),
             &[MouseButton::Left, MouseButton::Right]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_press_inputs_populate_scan_code_for_standard_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+
+        for vk in [0x20u32, 0x41u32, 0x0Du32] {
+            let [down, up] = build_key_press_inputs(vk);
+            assert_eq!(down.r#type, INPUT_KEYBOARD);
+            assert_eq!(up.r#type, INPUT_KEYBOARD);
+            unsafe {
+                assert_eq!(down.Anonymous.ki.wVk, VIRTUAL_KEY(vk as u16));
+                assert_eq!(up.Anonymous.ki.wVk, VIRTUAL_KEY(vk as u16));
+                assert_ne!(down.Anonymous.ki.wScan, 0);
+                assert!(down.Anonymous.ki.wScan <= 0xFF);
+                assert_eq!(down.Anonymous.ki.wScan, up.Anonymous.ki.wScan);
+                assert_eq!(down.Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+                assert_eq!(up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_press_inputs_set_extended_flag_for_extended_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_KEYBOARD, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_DELETE,
+            VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_NEXT, VK_PRIOR,
+            VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_UP,
+        };
+
+        let extended_keys = [
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+            VK_INSERT,
+            VK_DELETE,
+            VK_HOME,
+            VK_END,
+            VK_PRIOR,
+            VK_NEXT,
+            VK_RCONTROL,
+            VK_RMENU,
+            VK_DIVIDE,
+            VK_LWIN,
+            VK_RWIN,
+        ];
+
+        for vk in extended_keys {
+            let [down, up] = build_key_press_inputs(vk.0 as u32);
+            assert_eq!(down.r#type, INPUT_KEYBOARD);
+            assert_eq!(up.r#type, INPUT_KEYBOARD);
+            unsafe {
+                assert_eq!(down.Anonymous.ki.wVk, vk);
+                assert_eq!(up.Anonymous.ki.wVk, vk);
+                assert_ne!(down.Anonymous.ki.wScan, 0, "expected scan code for {:?}", vk);
+                assert!(down.Anonymous.ki.wScan <= 0xFF);
+                assert_eq!(down.Anonymous.ki.wScan, up.Anonymous.ki.wScan);
+                assert_eq!(down.Anonymous.ki.dwFlags, KEYEVENTF_EXTENDEDKEY);
+                assert_eq!(
+                    up.Anonymous.ki.dwFlags,
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_press_inputs_do_not_mark_non_extended_modifiers_as_extended() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RSHIFT,
+        };
+
+        for vk in [VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_LMENU] {
+            let [down, up] = build_key_press_inputs(vk.0 as u32);
+            unsafe {
+                assert_eq!(down.Anonymous.ki.wVk, vk);
+                assert_eq!(up.Anonymous.ki.wVk, vk);
+                assert_ne!(down.Anonymous.ki.wScan, 0);
+                assert!(down.Anonymous.ki.wScan <= 0xFF);
+                assert_eq!(down.Anonymous.ki.wScan, up.Anonymous.ki.wScan);
+                assert_eq!(down.Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+                assert_eq!(up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_press_inputs_handle_unmapped_vk_fallback_gracefully() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+
+        let [down, up] = build_key_inputs_with_scan(0xFE, 0, false);
+        unsafe {
+            assert_eq!(down.Anonymous.ki.wVk, VIRTUAL_KEY(0xFE));
+            assert_eq!(up.Anonymous.ki.wVk, VIRTUAL_KEY(0xFE));
+            assert_eq!(down.Anonymous.ki.wScan, 0);
+            assert_eq!(up.Anonymous.ki.wScan, 0);
+            assert_eq!(down.Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn key_hold_duration_scales_with_interval_and_caps_at_20ms() {
+        assert_eq!(key_hold_duration(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            key_hold_duration(Duration::from_millis(1)),
+            Duration::from_micros(500)
+        );
+        assert_eq!(
+            key_hold_duration(Duration::from_millis(10)),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            key_hold_duration(Duration::from_millis(40)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            key_hold_duration(Duration::from_millis(100)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            key_hold_duration(Duration::from_secs(1)),
+            Duration::from_millis(20)
         );
     }
 }
