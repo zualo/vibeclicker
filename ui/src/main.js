@@ -738,7 +738,7 @@ async function captureInput(keyCode, modifiers = 0) {
   $("#change-output-key").disabled = false;
   updateHotkeyBadge();
   updateContinuousModeUI();
-  notify(target === "hotkey" ? "Toggle hotkey updated." : "Output key updated.");
+  if (target === "hotkey") notify("Toggle hotkey updated.");
 }
 
 window.addEventListener("keydown", async (event) => {

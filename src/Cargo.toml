@@ -1,6 +1,6 @@
 [package]
 name = "vibeclicker"
-version = "0.3.3"
+version = "0.3.4"
 description = "A lightweight desktop autoclicker"
 authors = ["Rust AutoClicker"]
 edition = "2021"
