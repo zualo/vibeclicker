@@ -392,25 +392,41 @@ fn set_transparency_effects(
     Ok(())
 }
 
+fn resolve_dwm_dark_mode(transparency_enabled: bool, theme_is_dark: bool) -> bool {
+    transparency_enabled || theme_is_dark
+}
+
 fn set_native_acrylic(window: &WebviewWindow, enabled: bool, theme: settings::ThemePreference) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let dark = match theme {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        const DARK_ACRYLIC_TINT: (u8, u8, u8, u8) = (32, 32, 32, 150);
+        let theme_is_dark = match theme {
             settings::ThemePreference::Dark => true,
             settings::ThemePreference::Light => false,
             settings::ThemePreference::System => window.theme().map(|theme| theme == tauri::Theme::Dark).unwrap_or(true),
         };
+        let dark_mode: i32 = i32::from(resolve_dwm_dark_mode(enabled, theme_is_dark));
+        let native_hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let hwnd = windows::Win32::Foundation::HWND(native_hwnd.0);
         if enabled {
-            let tint = if dark { (32, 32, 32, 150) } else { (242, 242, 242, 150) };
-            window_vibrancy::apply_acrylic(window, Some(tint)).map_err(|error| error.to_string())
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20. Keep Windows 11 Acrylic on
+            // the dark backdrop regardless of UI theme, matching the dark tint
+            // used on older Windows builds.
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWINDOWATTRIBUTE(20),
+                    &dark_mode as *const _ as *const _,
+                    std::mem::size_of_val(&dark_mode) as u32,
+                );
+            }
+            window_vibrancy::apply_acrylic(window, Some(DARK_ACRYLIC_TINT))
+                .map_err(|error| error.to_string())
         } else {
             // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 and
             // DWMWA_SYSTEMBACKDROP_TYPE = 38; DWMSBT_AUTO = 0. AUTO restores
             // the native title bar backdrop after Acrylic is removed.
-            use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-            let native_hwnd = window.hwnd().map_err(|error| error.to_string())?;
-            let hwnd = windows::Win32::Foundation::HWND(native_hwnd.0);
-            let dark_mode: i32 = i32::from(dark);
             let backdrop: i32 = 0;
             let restored = unsafe {
                 let theme_result = DwmSetWindowAttribute(
@@ -619,6 +635,17 @@ fn main() {
                             let _ = event_window.hide();
                         }
                     }
+                    WindowEvent::ThemeChanged(_) => {
+                        let (transparency_effects, theme) = event_app
+                            .state::<AppState>()
+                            .config
+                            .lock()
+                            .map(|config| (config.transparency_effects, config.theme))
+                            .unwrap_or((false, settings::ThemePreference::System));
+                        if transparency_effects || theme == settings::ThemePreference::System {
+                            let _ = set_native_acrylic(&event_window, transparency_effects, theme);
+                        }
+                    }
                     _ => {}
                 });
             }
@@ -684,7 +711,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{reject_key_collision, resolve_target_window_height, WindowHeightBounds};
+    use super::{
+        reject_key_collision, resolve_dwm_dark_mode, resolve_target_window_height,
+        WindowHeightBounds,
+    };
+
+    #[test]
+    fn dwm_dark_mode_is_always_enabled_during_transparency() {
+        assert!(resolve_dwm_dark_mode(true, false));
+        assert!(resolve_dwm_dark_mode(true, true));
+    }
+
+    #[test]
+    fn dwm_dark_mode_matches_ui_theme_when_transparency_is_off() {
+        assert!(!resolve_dwm_dark_mode(false, false));
+        assert!(resolve_dwm_dark_mode(false, true));
+    }
 
     #[test]
     fn output_key_cannot_match_toggle_hotkey() {
